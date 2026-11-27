@@ -1,0 +1,258 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__DUSEKKAR_AIM_UNLOAD) == "function" then pcall(env.__DUSEKKAR_AIM_UNLOAD) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local RANGE, MIN_LEAD, MAX_LEAD = 75, 0.03, 0.14
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+
+local targetMode = env.__DUSEKKAR_TARGET_MODE == "SURVIVOR" and "SURVIVOR" or "KILLER"
+local savedPos = typeof(env.__DUSEKKAR_BTN_POS) == "UDim2" and env.__DUSEKKAR_BTN_POS or UDim2.new(1, -116, 0.5, -17)
+
+local runtimeActive, unloaded = false, false
+local lastFilterRef, gui, remoteFn, origInvoke = nil, nil, nil, nil
+local activeConns = {}
+
+local function isValidDusekkarMatch()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local pf = Workspace:FindFirstChild("Players")
+	local survivors = pf and pf:FindFirstChild("Survivors")
+	if not survivors or char.Parent ~= survivors then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (hum and hum.Health > 0) then return false end
+	local map = Workspace:FindFirstChild("Map")
+	local ingame = map and map:FindFirstChild("Ingame")
+	if not (ingame and ingame:FindFirstChild("Map")) then return false end
+
+	local name = char.Name:lower()
+	local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
+	return name == "dusekkar" or disp == "dusekkar"
+end
+
+local function hasLineOfSight(fromPos, toPos)
+	local ref = Workspace:FindFirstChild("Players") or LocalPlayer.Character
+	if ref and ref ~= lastFilterRef then
+		lastFilterRef = ref
+		rayParams.FilterDescendantsInstances = { ref }
+	end
+	local diff = toPos - fromPos
+	if diff.Magnitude < 1 then return true end
+	return Workspace:Raycast(fromPos, diff, rayParams) == nil
+end
+
+local function getPingSeconds()
+	local ok, val = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	return (ok and type(val) == "number" and val > 0) and (val / 1000) or 0.08
+end
+
+local function getBestTargetPos()
+	local char = LocalPlayer.Character
+	local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+	if not myRoot then return nil end
+
+	local pf = Workspace:FindFirstChild("Players")
+	local folder = pf and pf:FindFirstChild(targetMode == "KILLER" and "Killers" or "Survivors")
+	if not folder then return nil end
+
+	local myPos = myRoot.Position
+	local cam = Workspace.CurrentCamera
+	local camPos = cam and cam.CFrame.Position or myPos
+	local camLook = cam and cam.CFrame.LookVector or myRoot.CFrame.LookVector
+
+	local bestRoot, bestScore = nil, math.huge
+	for _, model in ipairs(folder:GetChildren()) do
+		if model:IsA("Model") and model ~= char then
+			local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if root and hum and hum.Health > 0 then
+				local dist = (root.Position - myPos).Magnitude
+				if dist <= RANGE and dist > 0.5 then
+					local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
+					local toTarget = root.Position - camPos
+					local dot = toTarget.Magnitude > 0.01 and camLook:Dot(toTarget.Unit) or 0
+					local score = dist * 0.45 + (1 - math.clamp(dot, -1, 1)) * 22 + (vis and 0 or 90)
+					if score < bestScore then
+						bestRoot, bestScore = root, score
+					end
+				end
+			end
+		end
+	end
+
+	if not bestRoot then return nil end
+
+	local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
+	local vel = bestRoot.AssemblyLinearVelocity
+	return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
+end
+
+local function hookRemote()
+	if remoteFn then return end
+	local ok, rf = pcall(function()
+		return ReplicatedStorage.Modules.Network.Network:WaitForChild("RemoteFunction", 5)
+	end)
+	if not (ok and rf and rf:IsA("RemoteFunction")) then return end
+	remoteFn = rf
+
+	local okCb, cur = pcall(function()
+		return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
+	end)
+	origInvoke = okCb and cur or nil
+
+	rf.OnClientInvoke = function(request, ...)
+		if not unloaded and runtimeActive and request == "GetMousePosition" then
+			local aimPos = getBestTargetPos()
+			if aimPos then return aimPos end
+		end
+		if origInvoke then
+			return origInvoke(request, ...)
+		end
+	end
+end
+
+local function buildToggle()
+	local parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	gui = Instance.new("ScreenGui")
+	gui.Name = "__DUSEKKAR_BeamAimUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 50
+	gui.Parent = parent
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(96, 34)
+	btn.Position = savedPos
+	btn.BackgroundTransparency = 0
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.AutoButtonColor = false
+	btn.Parent = gui
+
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", btn)
+	stroke.Thickness = 1.5
+
+	local function refreshVisual()
+		local isKiller = targetMode == "KILLER"
+		btn.Text = isKiller and "KILLER" or "SURVIVOR"
+		btn.BackgroundColor3 = isKiller and Color3.fromRGB(205, 35, 35) or Color3.fromRGB(35, 175, 65)
+		stroke.Color = isKiller and Color3.fromRGB(130, 15, 15) or Color3.fromRGB(18, 110, 38)
+	end
+	refreshVisual()
+
+	local activeInput, stateConn, startInputPos, startBtnPos, dragging = nil, nil, nil, nil, false
+
+	local function endActiveInput(fireClick)
+		if not activeInput then return end
+		local wasDrag = dragging
+		if stateConn then
+			pcall(function() stateConn:Disconnect() end)
+			stateConn = nil
+		end
+		activeInput, dragging = nil, false
+		if fireClick and not wasDrag then
+			targetMode = targetMode == "KILLER" and "SURVIVOR" or "KILLER"
+			env.__DUSEKKAR_TARGET_MODE = targetMode
+			refreshVisual()
+		end
+	end
+
+	activeConns[#activeConns + 1] = btn.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if activeInput then
+			local st = activeInput.UserInputState
+			if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then
+				endActiveInput(false)
+			else
+				return
+			end
+		end
+		activeInput = input
+		startInputPos = input.Position
+		startBtnPos = Vector2.new(btn.AbsolutePosition.X, btn.AbsolutePosition.Y)
+		dragging = false
+		stateConn = input.Changed:Connect(function()
+			if input ~= activeInput then return end
+			local st = input.UserInputState
+			if st == Enum.UserInputState.End then endActiveInput(true)
+			elseif st == Enum.UserInputState.Cancel then endActiveInput(false) end
+		end)
+	end)
+
+	activeConns[#activeConns + 1] = UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then return end
+		local isTouch = input == activeInput
+		local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+		if not (isTouch or isMouse) then return end
+
+		local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+		if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+		if dragging then
+			local cam = Workspace.CurrentCamera
+			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+			savedPos = UDim2.fromOffset(
+				math.clamp(startBtnPos.X + dx, 4, vp.X - btn.AbsoluteSize.X - 4),
+				math.clamp(startBtnPos.Y + dy, 4, vp.Y - btn.AbsoluteSize.Y - 4)
+			)
+			env.__DUSEKKAR_BTN_POS = savedPos
+			btn.Position = savedPos
+		end
+	end)
+
+	activeConns[#activeConns + 1] = UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then endActiveInput(true) end
+	end)
+end
+
+local function stopRuntime()
+	if not runtimeActive then return end
+	runtimeActive = false
+	for _, c in ipairs(activeConns) do pcall(function() c:Disconnect() end) end
+	table.clear(activeConns)
+	if gui then pcall(function() gui:Destroy() end) end
+	gui = nil
+end
+
+local function startRuntime()
+	if runtimeActive or unloaded then return end
+	runtimeActive = true
+	hookRemote()
+	buildToggle()
+end
+
+task.spawn(function()
+	while not unloaded do
+		if isValidDusekkarMatch() then
+			if not runtimeActive then startRuntime() end
+		else
+			if runtimeActive then stopRuntime() end
+		end
+		task.wait(0.4)
+	end
+end)
+
+env.__DUSEKKAR_AIM_UNLOAD = function()
+	if unloaded then return end
+	unloaded = true
+	stopRuntime()
+	if remoteFn and origInvoke then
+		pcall(function() remoteFn.OnClientInvoke = origInvoke end)
+	end
+	remoteFn, origInvoke = nil, nil
+	env.__DUSEKKAR_AIM_UNLOAD = nil
+end
